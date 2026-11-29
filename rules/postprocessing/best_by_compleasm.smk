@@ -49,7 +49,9 @@ rule best_by_compleasm:
     """
     input:
         unpack(lambda w: with_mode_decisions(w, {
-            "braker_raw":  f"output/{w.sample}/braker.tsebra.raw.gtf",
+            # cleaned of redundant extra-candidate transcripts when
+            # extra_candidate_gtf is set (run_tsebra.smk, tsebra_result_gtf)
+            "braker_raw":  tsebra_result_gtf(w.sample),
             "augustus_gtf": f"output/{w.sample}/augustus.hints.fixed.gtf",
             "genome": os.path.join(get_braker_dir(w), "genome.fa"),
             "genemark_gtf": _bbc_genemark_gtf(w),

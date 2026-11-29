@@ -20,6 +20,29 @@ candidate   Convert another predictor's gene models (GTF or GFF3) to an
               unmasked_provenance.py candidate --in vipsania.gff3 \\
                   --prefix vipsania_ --source vipsania --out vipsania.gtf
 
+cleanup     Remove redundant transcripts that only an extra candidate set
+            contributed to TSEBRA's result. A transcript is candidate-only if
+            its coding structure (CDS plus stop codon) is in a --candidate set
+            and in none of the --evidence sets. It is removed when a kept
+            (non-candidate-only) transcript on the same strand shares coding
+            sequence with it and
+              same_introns      has the identical intron chain (the candidate
+                                differs only at the coding ends), or
+              single_exon_fragment
+                                the candidate is single-exon and the kept
+                                transcript is multi-exon.
+            Every other transcript is kept. Gene lines whose transcripts are all
+            removed are removed too. The report lists every candidate-only
+            transcript with its decision and the kept transcript(s) behind it.
+
+              unmasked_provenance.py cleanup --gtf braker.tsebra.raw.gtf \
+                  --evidence masked_augustus=augustus.hints.fixed.gtf \
+                  --evidence genemark=GeneMark-ETP/genemark.gtf \
+                  --evidence training=GeneMark-ETP/training.gtf \
+                  --candidate vipsania=candidates/vipsania.gtf \
+                  --out braker.tsebra.cleaned.gtf --report cleanup_report.tsv \
+                  --summary cleanup_summary.txt
+
 provenance  Label each transcript of the final gene set by the source gene
             sets that contain a transcript with the identical coding
             structure (sequence, strand, CDS plus stop codon intervals).
@@ -205,6 +228,117 @@ def cmd_candidate(a):
           f"start/stop codons derived from CDS ends for {derived} transcripts", file=sys.stderr)
 
 
+def _chain(iv):
+    return tuple((x[1] + 1, y[0] - 1) for x, y in zip(iv, iv[1:]))
+
+
+def _cds_overlap(a, b):
+    i = j = 0
+    while i < len(a) and j < len(b):
+        if a[i][1] < b[j][0]:
+            i += 1
+        elif b[j][1] < a[i][0]:
+            j += 1
+        else:
+            return True
+    return False
+
+
+def cmd_cleanup(a):
+    import bisect
+    struct, _ = cds_structures(a.gtf)
+    evidence, candidate = set(), {}
+    for spec in a.evidence:
+        _, path = spec.split("=", 1)
+        evidence.update(cds_structures(path)[0].values())
+    for spec in a.candidate:
+        name, path = spec.split("=", 1)
+        candidate[name] = set(cds_structures(path)[0].values())
+
+    cand_only = {}
+    for tx, key in struct.items():
+        if key in evidence:
+            continue
+        hits = [n for n, keys in candidate.items() if key in keys]
+        if hits:
+            cand_only[tx] = ",".join(hits)
+
+    # kept (non-candidate-only) transcripts per sequence and strand, by span
+    kept = defaultdict(list)
+    for tx, (seq, strand, iv) in struct.items():
+        if tx not in cand_only:
+            kept[(seq, strand)].append((iv[0][0], iv[-1][1], tx))
+    maxspan = defaultdict(int)
+    for k in kept:
+        kept[k].sort()
+        maxspan[k] = max(e - s for s, e, _ in kept[k])
+    starts = {k: [s for s, _, _ in v] for k, v in kept.items()}
+
+    drop, rows = set(), []
+    counts = Counter()
+    for tx, sets in sorted(cand_only.items(), key=lambda t: (struct[t[0]][0], struct[t[0]][2][0][0])):
+        seq, strand, iv = struct[tx]
+        k = (seq, strand)
+        s, e = iv[0][0], iv[-1][1]
+        lo = bisect.bisect_left(starts.get(k, []), s - maxspan.get(k, 0))
+        hi = bisect.bisect_right(starts.get(k, []), e)
+        over = [ktx for ks, ke, ktx in kept.get(k, [])[lo:hi]
+                if ke >= s and _cds_overlap(iv, struct[ktx][2])]
+        ch = _chain(iv)
+        same = [o for o in over if ch and _chain(struct[o][2]) == ch]
+        spliced = [o for o in over if len(struct[o][2]) > 1]
+        if same:
+            decision, why = "remove_same_introns", same
+        elif not ch and spliced:
+            decision, why = "remove_single_exon_fragment", spliced
+        else:
+            decision, why = "keep", over
+        counts[decision] += 1
+        if decision != "keep":
+            drop.add(tx)
+        rows.append(f"{tx}\t{sets}\t{seq}\t{strand}\t{s}\t{e}\t{len(iv)}\t{decision}\t{','.join(why) or '-'}\n")
+
+    # transcript -> gene from attributes; drop genes left without transcripts
+    tx_gene = {}
+    with open(a.gtf) as f:
+        for line in f:
+            m, g = TX_RE.search(line), GENE_RE.search(line)
+            if m and g:
+                tx_gene[m.group(1)] = g.group(1)
+    gene_txs = defaultdict(set)
+    for tx, g in tx_gene.items():
+        gene_txs[g].add(tx)
+    empty_genes = {g for g, txs in gene_txs.items() if txs and txs <= drop}
+
+    n_out = 0
+    with open(a.gtf) as f, open(a.out, "w") as out:
+        for line in f:
+            c = line.rstrip("\n").split("\t")
+            if len(c) >= 9 and not line.startswith("#"):
+                m = TX_RE.search(c[8])
+                if m:
+                    if m.group(1) in drop:
+                        continue
+                elif c[2] == "transcript" and c[8].strip() in drop:
+                    continue
+                elif c[2] == "gene":
+                    g = GENE_RE.search(c[8])
+                    if (g.group(1) if g else c[8].strip()) in empty_genes:
+                        continue
+            out.write(line)
+            n_out += 1
+
+    with open(a.report, "w") as rep:
+        rep.write("transcript_id\tcandidate_sets\tseqid\tstrand\tcds_start\tcds_end\tn_cds\tdecision\tkept_transcripts\n")
+        rep.writelines(rows)
+    lines = [f"transcripts\t{len(struct)}", f"candidate_only\t{len(cand_only)}"] + \
+            [f"{k}\t{counts[k]}" for k in ("keep", "remove_same_introns", "remove_single_exon_fragment")] + \
+            [f"transcripts_after\t{len(struct) - len(drop)}", f"genes_removed\t{len(empty_genes)}"]
+    with open(a.summary, "w") as sm:
+        sm.write("\n".join(lines) + "\n")
+    print("[cleanup] " + "; ".join(lines), file=sys.stderr)
+
+
 def cmd_provenance(a):
     final, gene_of = cds_structures(a.final)
     masked = set(a.masked.split(",")) if a.masked else set()
@@ -250,6 +384,13 @@ def main():
     p.add_argument("--cds-excludes-stop", action="store_true",
                    help="input CDS ends before the stop codon (default: CDS includes it)")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("cleanup")
+    p.add_argument("--gtf", required=True, help="TSEBRA output")
+    p.add_argument("--evidence", action="append", required=True, help="NAME=GTF of an evidence-based gene set (repeatable)")
+    p.add_argument("--candidate", action="append", required=True, help="NAME=GTF of an extra candidate set (repeatable)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--report", required=True)
+    p.add_argument("--summary", required=True)
     p = sub.add_parser("provenance")
     p.add_argument("--final", required=True)
     p.add_argument("--source", action="append", required=True, help="NAME=GTF (repeatable)")
@@ -258,7 +399,8 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--summary", required=True)
     a = ap.parse_args()
-    {"prefix": cmd_prefix, "candidate": cmd_candidate, "provenance": cmd_provenance}[a.cmd](a)
+    {"prefix": cmd_prefix, "candidate": cmd_candidate, "cleanup": cmd_cleanup,
+     "provenance": cmd_provenance}[a.cmd](a)
 
 
 if __name__ == "__main__":

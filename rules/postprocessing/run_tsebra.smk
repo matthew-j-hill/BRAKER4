@@ -48,6 +48,14 @@ def candidate_gtfs(sample):
         sets.append((name, f"output/{sample}/candidates/{name}.gtf"))
     return sets
 
+def tsebra_result_gtf(sample):
+    """TSEBRA's gene set as used downstream: cleaned of redundant transcripts
+    from the extra candidate sets (candidate_sets.smk, clean_candidate_sets)
+    when [paths] extra_candidate_gtf is set, otherwise TSEBRA's raw output."""
+    if any(label != "unmasked" for label, _ in candidate_gtfs(sample)):
+        return f"output/{sample}/braker.tsebra.cleaned.gtf"
+    return f"output/{sample}/braker.tsebra.raw.gtf"
+
 def get_tsebra_inputs(wildcards):
     """
     Mode-dependent inputs for the run_tsebra rule.

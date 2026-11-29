@@ -292,6 +292,9 @@ rule collect_results:
         if [ -f "$OUTDIR/provenance/provenance.tsv" ]; then
             mkdir -p "$RESULTS/provenance"
             cp "$OUTDIR/provenance/provenance.tsv" "$OUTDIR/provenance/provenance_summary.txt" "$RESULTS/provenance/"
+            for f in cleanup_report.tsv cleanup_summary.txt; do
+                [ -f "$OUTDIR/candidates/$f" ] && cp "$OUTDIR/candidates/$f" "$RESULTS/provenance/"
+            done
             echo "[INFO] Collected gene-set provenance"
         fi
 
