@@ -90,11 +90,24 @@ rule run_feelnc:
         echo "[INFO] StringTie input: $STRINGTIE_ABS" >> {log}
         echo "[INFO] Reference mRNA: $BRAKER_ABS" >> {log}
 
-        # FEELnc's work dir goes to the node-local disk
-        scratch_dir outDir "feelnc_{wildcards.sample}" "{params.tmp_root}" 10 \
+        # FEELnc's work dir goes to the node-local disk (room for the
+        # rewrapped genome copy below)
+        scratch_dir outDir "feelnc_{wildcards.sample}" "{params.tmp_root}" 20 \
             "$WORKDIR/{params.workdir}" 2>> {log}
         trap 'rm -rf -- "$SCRATCH"' EXIT
         cd "$outDir"
+
+        # FEELnc_codpot.pl reads the genome through BioPerl's Bio::DB::Fasta,
+        # whose index stores the line length in a 16-bit field (STRUCT
+        # 'QQQnnCa*'); BioPerl >= 1.7 no longer refuses lines over 65,535
+        # characters, so longer lines (e.g. one-line chromosomes) wrap the
+        # field silently and every read past the first line comes from the
+        # wrong file position, eventually crossing into the next header
+        # ("Invalid characters were: >..."). FEELnc gets a copy wrapped at 60.
+        perl -ne 'if (/^>/) {{ print }} else {{ chomp; print "$1\n" while /(.{{1,60}})/g }}' \
+            "$GENOME_ABS" > genome_wrapped.fa
+        GENOME_ABS=$(readlink -f genome_wrapped.fa)
+        echo "[INFO] Genome rewrapped at 60 bases per line for BioPerl: $GENOME_ABS" >> "$LOG_ABS"
 
         # Fix braker.gtf: AUGUSTUS transcript/gene lines have bare IDs without
         # transcript_id/gene_id attributes. FEELnc requires standard GTF format.
@@ -159,7 +172,9 @@ rule run_feelnc:
                 --mode=shuffle \
                 --outdir=codpot_out \
                 -p {threads} \
-                >> "$LOG_ABS" 2>&1
+                2>&1 | tr '\r' '\n' \
+                | {{ grep -v -E '^[[:space:]]*(Extracting ORFs/cDNAs|Parse input file)' || true; }} \
+                >> "$LOG_ABS"
             LNC=codpot_out/candidate_lncrna.gtf.lncRNA.gtf
             if [ ! -f "$LNC" ]; then
                 echo "[ERROR] FEELnc_codpot.pl exited 0 but did not write $LNC" >> "$LOG_ABS"
